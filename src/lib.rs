@@ -5,7 +5,11 @@
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Outcome { Success = 1, Retryable = 0, PermanentFail = -1 }
+pub enum Outcome {
+    Success = 1,
+    Retryable = 0,
+    PermanentFail = -1,
+}
 
 #[derive(Debug, Clone)]
 pub struct Attempt {
@@ -25,7 +29,15 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     pub fn new(max_retries: u32, base_delay_us: u64, max_delay_us: u64) -> Self {
-        Self { max_retries, base_delay_us, max_delay_us, attempts: Vec::new(), successes: 0, retries: 0, permanent_fails: 0 }
+        Self {
+            max_retries,
+            base_delay_us,
+            max_delay_us,
+            attempts: Vec::new(),
+            successes: 0,
+            retries: 0,
+            permanent_fails: 0,
+        }
     }
 
     pub fn record(&mut self, outcome: Outcome, latency_us: u64) {
@@ -34,18 +46,23 @@ impl RetryPolicy {
             Outcome::Retryable => self.retries += 1,
             Outcome::PermanentFail => self.permanent_fails += 1,
         }
-        self.attempts.push(Attempt { outcome, latency_us });
+        self.attempts.push(Attempt {
+            outcome,
+            latency_us,
+        });
     }
 
     /// Should we retry given the current attempt count?
     pub fn should_retry(&self, attempt: u32) -> bool {
-        attempt < self.max_retries
-            && self.permanent_fails == 0 // don't retry after permanent failure
+        attempt < self.max_retries && self.permanent_fails == 0 // don't retry after permanent failure
     }
 
     /// Exponential backoff with jitter.
     pub fn backoff_us(&self, attempt: u32) -> u64 {
-        let exp = self.base_delay_us.checked_shl(attempt).unwrap_or(self.max_delay_us);
+        let exp = self
+            .base_delay_us
+            .checked_shl(attempt)
+            .unwrap_or(self.max_delay_us);
         let jitter = (exp / 10).max(1);
         let delay = exp + (jitter * ((attempt as u64 * 7 + 13) % 10)) / 10;
         delay.min(self.max_delay_us)
@@ -53,14 +70,24 @@ impl RetryPolicy {
 
     pub fn success_rate(&self) -> f64 {
         let total = self.successes + self.retries + self.permanent_fails;
-        if total == 0 { return 1.0; }
+        if total == 0 {
+            return 1.0;
+        }
         self.successes as f64 / total as f64
     }
 
-    pub fn attempt_count(&self) -> usize { self.attempts.len() }
-    pub fn successes(&self) -> u64 { self.successes }
-    pub fn retries(&self) -> u64 { self.retries }
-    pub fn permanent_fails(&self) -> u64 { self.permanent_fails }
+    pub fn attempt_count(&self) -> usize {
+        self.attempts.len()
+    }
+    pub fn successes(&self) -> u64 {
+        self.successes
+    }
+    pub fn retries(&self) -> u64 {
+        self.retries
+    }
+    pub fn permanent_fails(&self) -> u64 {
+        self.permanent_fails
+    }
 }
 
 pub struct CircuitBreaker {
@@ -73,11 +100,22 @@ pub struct CircuitBreaker {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CircuitState { Closed = 1, HalfOpen = 0, Open = -1 }
+pub enum CircuitState {
+    Closed = 1,
+    HalfOpen = 0,
+    Open = -1,
+}
 
 impl CircuitBreaker {
     pub fn new(failure_threshold: u32, recovery_timeout_us: u64) -> Self {
-        Self { failure_threshold, recovery_timeout_us, consecutive_failures: 0, state: CircuitState::Closed, opened_at: None, total_opens: 0 }
+        Self {
+            failure_threshold,
+            recovery_timeout_us,
+            consecutive_failures: 0,
+            state: CircuitState::Closed,
+            opened_at: None,
+            total_opens: 0,
+        }
     }
 
     pub fn record_outcome(&mut self, outcome: Outcome, now_us: u64) {
@@ -115,8 +153,12 @@ impl CircuitBreaker {
         true // Closed or HalfOpen
     }
 
-    pub fn state(&self) -> CircuitState { self.state }
-    pub fn total_opens(&self) -> u64 { self.total_opens }
+    pub fn state(&self) -> CircuitState {
+        self.state
+    }
+    pub fn total_opens(&self) -> u64 {
+        self.total_opens
+    }
 }
 
 #[cfg(test)]
