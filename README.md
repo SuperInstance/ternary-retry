@@ -14,6 +14,13 @@ GPU kernel launches fail in qualitatively different ways. A transient ECC error 
 
 The circuit breaker adds a second safety layer: if retryable failures stack up past a threshold, the breaker trips to `Open` and blocks all further attempts for a recovery period, preventing cascading failures from overwhelming an already-degraded GPU.
 
+## Install
+
+```toml
+[dependencies]
+ternary-retry = "0.2"
+```
+
 ## How It Works
 
 ### Exponential Backoff with Jitter
@@ -24,9 +31,9 @@ The delay before attempt *n* is:
 delay(n) = min(base · 2ⁿ + jitter(n), max_delay)
 ```
 
-where `jitter(n) = (base · 2ⁿ / 10) · ((7n + 13) mod 10) / 10`.
+where `jitter(n) = max(base · 2ⁿ / 10, 1) · ((7n + 13) mod 10) / 10`, in integer arithmetic.
 
-The jitter is deterministic-per-attempt (no RNG dependency) yet varies enough across attempts to decorrelate concurrent retries. The `min` cap prevents overflow-driven delays.
+The jitter is deterministic per attempt (no RNG dependency). It varies across attempts, but two callers on the same attempt wait the same time. The `min` cap holds for any attempt number; nothing overflows.
 
 **Complexity:** O(1) per backoff computation.
 
@@ -50,8 +57,9 @@ The breaker follows a three-state model mapped to ternary values:
 ```
 
 - **Closed (+1):** Requests flow normally. Consecutive failures increment a counter.
+- A permanent failure trips the breaker at once.
 - **Open (-1):** All requests blocked. After `recovery_timeout_us`, transitions to HalfOpen.
-- **HalfOpen (0):** Exactly one probe request is allowed. Success → Closed; failure → Open.
+- **HalfOpen (0):** One probe request is allowed. Success → Closed; any failure → Open. If no outcome is recorded, another probe is allowed one timeout later.
 
 **Complexity:** O(1) per decision. Space: O(1) state.
 
@@ -68,12 +76,12 @@ Undefined (returns 1.0) when no attempts have been recorded.
 ```rust
 use ternary_retry::{RetryPolicy, Outcome, CircuitBreaker};
 
-let mut policy = RetryPolicy::new(max_retries: 3, base_delay_us: 1000, max_delay_us: 100_000);
+let mut policy = RetryPolicy::new(3, 1000, 100_000); // max retries, base µs, max µs
 
 // Simulate kernel launches
-policy.record(Outcome::Retryable, latency_us: 50);
-policy.record(Outcome::Retryable, latency_us: 120);
-policy.record(Outcome::Success,   latency_us: 45);
+policy.record(Outcome::Retryable, 50);
+policy.record(Outcome::Retryable, 120);
+policy.record(Outcome::Success, 45);
 
 assert!(policy.success_rate() > 0.0);
 assert!(!policy.should_retry(3)); // exhausted
@@ -82,9 +90,9 @@ assert!(!policy.should_retry(3)); // exhausted
 ### Circuit Breaker
 
 ```rust
-let mut cb = CircuitBreaker::new(failure_threshold: 3, recovery_timeout_us: 5_000);
+let mut cb = CircuitBreaker::new(3, 5_000); // failure threshold, recovery µs
 
-for _ in 0..3 { cb.record_outcome(Outcome::Retryable, now_us: 0); }
+for _ in 0..3 { cb.record_outcome(Outcome::Retryable, 0); }
 assert!(!cb.allow(100)); // Open — blocked
 
 assert!(cb.allow(5_100)); // HalfOpen — probe allowed
@@ -98,8 +106,9 @@ cb.record_outcome(Outcome::Success, 5_200); // → Closed
 | Method | Returns | Description |
 |--------|---------|-------------|
 | `new(max_retries, base_delay_us, max_delay_us)` | `Self` | Configure backoff bounds |
-| `record(outcome, latency_us)` | `()` | Log an attempt |
-| `should_retry(attempt)` | `bool` | Whether attempt *n* is within bounds |
+| `record(outcome, latency_us)` | `()` | Count an attempt (latency is not stored) |
+| `should_retry(attempt)` | `bool` | Within bounds, and the last recorded outcome was not permanent |
+| `should_retry_after(outcome, attempt)` | `bool` | The same for one operation's own outcome, when a policy is shared |
 | `backoff_us(attempt)` | `u64` | Delay in microseconds for attempt *n* |
 | `success_rate()` | `f64` | Fraction of attempts that succeeded |
 

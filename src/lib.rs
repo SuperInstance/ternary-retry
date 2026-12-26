@@ -2,8 +2,6 @@
 //!
 //! Retry policy for GPU kernel execution with ternary outcome.
 
-use std::collections::VecDeque;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Success = 1,
@@ -21,7 +19,8 @@ pub struct RetryPolicy {
     max_retries: u32,
     base_delay_us: u64,
     max_delay_us: u64,
-    attempts: Vec<Attempt>,
+    /// The most recent outcome recorded.
+    last: Option<Outcome>,
     successes: u64,
     retries: u64,
     permanent_fails: u64,
@@ -33,7 +32,7 @@ impl RetryPolicy {
             max_retries,
             base_delay_us,
             max_delay_us,
-            attempts: Vec::new(),
+            last: None,
             successes: 0,
             retries: 0,
             permanent_fails: 0,
@@ -46,26 +45,31 @@ impl RetryPolicy {
             Outcome::Retryable => self.retries += 1,
             Outcome::PermanentFail => self.permanent_fails += 1,
         }
-        self.attempts.push(Attempt {
-            outcome,
-            latency_us,
-        });
+        let _ = latency_us; // not stored: nothing reads it, and a log would grow without end
+        self.last = Some(outcome);
     }
 
     /// Should we retry given the current attempt count?
+    ///
+    /// False if the most recently recorded outcome was a permanent failure. That
+    /// is right when one operation at a time uses the policy. If several share
+    /// it, use [`should_retry_after`](Self::should_retry_after).
     pub fn should_retry(&self, attempt: u32) -> bool {
-        attempt < self.max_retries && self.permanent_fails == 0 // don't retry after permanent failure
+        attempt < self.max_retries && self.last != Some(Outcome::PermanentFail)
     }
 
-    /// Exponential backoff with jitter.
+    /// Should an operation whose own last outcome was `outcome` be retried?
+    pub fn should_retry_after(&self, outcome: Outcome, attempt: u32) -> bool {
+        outcome == Outcome::Retryable && attempt < self.max_retries
+    }
+
+    /// Exponential backoff with jitter, never more than `max_delay_us`.
     pub fn backoff_us(&self, attempt: u32) -> u64 {
-        let exp = self
-            .base_delay_us
-            .checked_shl(attempt)
-            .unwrap_or(self.max_delay_us);
+        // Worked in u128: any shift of 64 or more is already past every u64 cap.
+        let exp = (self.base_delay_us as u128) << attempt.min(64);
         let jitter = (exp / 10).max(1);
-        let delay = exp + (jitter * ((attempt as u64 * 7 + 13) % 10)) / 10;
-        delay.min(self.max_delay_us)
+        let delay = exp.saturating_add(jitter * ((attempt as u128 * 7 + 13) % 10) / 10);
+        delay.min(self.max_delay_us as u128) as u64
     }
 
     pub fn success_rate(&self) -> f64 {
@@ -77,7 +81,7 @@ impl RetryPolicy {
     }
 
     pub fn attempt_count(&self) -> usize {
-        self.attempts.len()
+        (self.successes + self.retries + self.permanent_fails) as usize
     }
     pub fn successes(&self) -> u64 {
         self.successes
@@ -125,32 +129,39 @@ impl CircuitBreaker {
                 self.state = CircuitState::Closed;
             }
             Outcome::Retryable => {
-                self.consecutive_failures += 1;
-                if self.consecutive_failures >= self.failure_threshold {
-                    self.state = CircuitState::Open;
-                    self.opened_at = Some(now_us);
-                    self.total_opens += 1;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                // A failed probe reopens whatever the count.
+                if self.state != CircuitState::Closed
+                    || self.consecutive_failures >= self.failure_threshold
+                {
+                    self.open(now_us);
                 }
             }
-            Outcome::PermanentFail => {
-                self.state = CircuitState::Open;
-                self.opened_at = Some(now_us);
-                self.total_opens += 1;
-            }
+            Outcome::PermanentFail => self.open(now_us),
         }
     }
 
+    fn open(&mut self, now_us: u64) {
+        if self.state != CircuitState::Open {
+            self.total_opens += 1;
+        }
+        self.state = CircuitState::Open;
+        self.opened_at = Some(now_us);
+    }
+
+    /// Whether a request may proceed. After the recovery timeout one probe is
+    /// allowed; if its outcome is not recorded, another is allowed one timeout later.
     pub fn allow(&mut self, now_us: u64) -> bool {
-        if self.state == CircuitState::Open {
-            if let Some(opened) = self.opened_at {
-                if now_us >= opened + self.recovery_timeout_us {
-                    self.state = CircuitState::HalfOpen;
-                    return true; // allow one probe
-                }
-            }
+        if self.state == CircuitState::Closed {
+            return true;
+        }
+        let since = self.opened_at.unwrap_or(0);
+        if now_us.saturating_sub(since) < self.recovery_timeout_us {
             return false;
         }
-        true // Closed or HalfOpen
+        self.state = CircuitState::HalfOpen;
+        self.opened_at = Some(now_us);
+        true
     }
 
     pub fn state(&self) -> CircuitState {
